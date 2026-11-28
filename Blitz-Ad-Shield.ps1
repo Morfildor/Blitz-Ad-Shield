@@ -512,6 +512,95 @@ function Initialize-PipeType {
     Add-Type -TypeDefinition $PipeSource -Language CSharp
 }
 
+# ---------------------------------------------------------------------------
+# Blitz self-update restart.
+# Blitz installs its own updates right after launch, then starts itself again as
+# "Blitz.exe --updated". That new process does not inherit the private pipe, so it
+# runs unfiltered. Shield closes that one instance (only one Shield launched moments
+# earlier) and starts it again through the pipe, once per worker run.
+# ---------------------------------------------------------------------------
+$script:UpdateRestartWindowSeconds = 180
+$script:UpdateRestartUsed = $false
+$script:RestartAfterUpdate = $false
+
+function Get-BlitzProcessInfo {
+    @(Get-CimInstance -ClassName Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            [pscustomobject]@{
+                ProcessId      = [int]$_.ProcessId
+                ExecutablePath = [string]$_.ExecutablePath
+                CommandLine    = [string]$_.CommandLine
+                CreationDate   = $_.CreationDate
+            }
+        })
+}
+
+function Test-SameBlitzPath {
+    param([string]$Path, [string]$BlitzPath)
+    if (-not $Path -or -not $BlitzPath) { return $false }
+    try { return [string]::Equals([IO.Path]::GetFullPath($Path), [IO.Path]::GetFullPath($BlitzPath), [StringComparison]::OrdinalIgnoreCase) }
+    catch { return $false }
+}
+
+# Processes from this Blitz install that started after Shield launched it.
+function Select-BlitzProcessesSince {
+    param([object[]]$Processes, [string]$BlitzPath, [datetime]$LaunchedAt)
+    $since = $LaunchedAt.AddSeconds(-2)
+    @($Processes | Where-Object {
+        $null -ne $_ -and $null -ne $_.CreationDate -and $_.CreationDate -ge $since -and
+        (Test-SameBlitzPath -Path $_.ExecutablePath -BlitzPath $BlitzPath)
+    })
+}
+
+# The main (non-helper) Blitz process that Blitz's updater started after Shield's launch.
+function Select-UpdateRelaunch {
+    param([object[]]$Processes, [string]$BlitzPath, [datetime]$LaunchedAt)
+    $found = @(Select-BlitzProcessesSince -Processes $Processes -BlitzPath $BlitzPath -LaunchedAt $LaunchedAt |
+        Where-Object { $_.CommandLine -match '(^|\s)--updated(\s|$)' -and $_.CommandLine -notmatch '--type=' })
+    if ($found.Count -eq 0) { return $null }
+    return $found[0]
+}
+
+# Called after the pipe closed. True when Blitz restarted itself after an update and
+# that unprotected instance was closed, so the caller should launch Blitz again.
+function Invoke-UpdateRestart {
+    param([string]$BlitzPath, [datetime]$LaunchedAt)
+    if ($script:UpdateRestartUsed) { return $false }
+    if (((Get-Date) - $LaunchedAt).TotalSeconds -gt $script:UpdateRestartWindowSeconds) { return $false }
+
+    # The updater patches files for several seconds before the new Blitz appears.
+    $script:ConnectionPhase = 'checking whether Blitz restarted itself after an update'
+    $relaunch = $null
+    $deadline = (Get-Date).AddSeconds(30)
+    while ($null -eq $relaunch -and (Get-Date) -lt $deadline) {
+        $relaunch = Select-UpdateRelaunch -Processes (Get-BlitzProcessInfo) -BlitzPath $BlitzPath -LaunchedAt $LaunchedAt
+        if ($null -eq $relaunch) { Start-Sleep -Milliseconds 1000 }
+    }
+    if ($null -eq $relaunch) { return $false }
+
+    $script:UpdateRestartUsed = $true
+    Write-Host 'Blitz restarted itself to finish installing an update, without the private connection.'
+    Write-Host 'Reconnecting to Blitz: restarting it through Shield so ads stay blocked...'
+    # Let the updated Blitz finish starting before it is closed.
+    $age = ((Get-Date) - $relaunch.CreationDate).TotalSeconds
+    if ($age -lt 8) { Start-Sleep -Milliseconds ([int]((8 - $age) * 1000)) }
+
+    $script:ConnectionPhase = 'closing the unprotected Blitz after its update'
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        $targets = @(Select-BlitzProcessesSince -Processes (Get-BlitzProcessInfo) -BlitzPath $BlitzPath -LaunchedAt $LaunchedAt)
+        if ($targets.Count -eq 0) { break }
+        foreach ($target in $targets) {
+            try { Stop-Process -Id $target.ProcessId -Force -ErrorAction Stop } catch { }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    if (Get-Process -Name Blitz -ErrorAction SilentlyContinue) {
+        Write-Warning 'Blitz could not be closed after its update.'
+        return $false
+    }
+    return $true
+}
+
 # Runs one Blitz session over the private pipe.
 # Returns $false only if Blitz could not be started this way (the caller may fall
 # back to the TCP port). Returns $true once Blitz was started and the session ended.
@@ -524,6 +613,7 @@ function Start-PipeSession {
         $script:Sequence = 0
         $script:PagesAttached = 0
         $script:ConnectionPhase = 'launching Blitz over a private pipe'
+        $launchedAt = Get-Date
         $script:Pipe = [CdpPipe]::Launch($BlitzPath, '--remote-debugging-pipe --remote-debugging-io-pipes={READ},{WRITE}')
     }
     catch {
@@ -566,6 +656,10 @@ function Start-PipeSession {
 
     if (-not $received) {
         throw 'Blitz closed before it answered. If Blitz was just updated, close it fully and start it through Shield again.'
+    }
+    if (Invoke-UpdateRestart -BlitzPath $BlitzPath -LaunchedAt $launchedAt) {
+        $script:RestartAfterUpdate = $true
+        return $true
     }
     if ($exited) {
         # Blitz's helper processes need a moment to finish closing after the main one exits.
@@ -691,15 +785,20 @@ if (-not (Test-Path -LiteralPath $BlitzPath -PathType Leaf)) {
     throw "Blitz.exe was not found: $BlitzPath`nPass -BlitzPath 'C:\path\to\Blitz.exe' if installed elsewhere."
 }
 
-# Do not terminate Blitz, Riot, or any other running process.
+# Never terminate a Blitz that Shield did not start, Riot, or any other process.
 if (Get-Process -Name Blitz -ErrorAction SilentlyContinue) {
-    throw 'Blitz is already running. Fully exit Blitz from the system tray and try again. This tool never kills Blitz automatically.'
+    throw 'Blitz is already running. Fully exit Blitz from the system tray and try again. Shield never closes a Blitz it did not start.'
 }
 
 try {
     $done = $false
     if (-not $UsePort) {
         $done = Start-PipeSession -BlitzPath $BlitzPath
+        if ($done -and $script:RestartAfterUpdate) {
+            # One relaunch after Blitz's own update; Invoke-UpdateRestart will not fire again.
+            $script:RestartAfterUpdate = $false
+            $done = Start-PipeSession -BlitzPath $BlitzPath
+        }
         if (-not $done) {
             Write-Warning 'Falling back to the local TCP debugging port. Other programs on this PC may be able to reach it while Blitz runs.'
         }

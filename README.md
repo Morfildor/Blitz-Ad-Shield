@@ -8,7 +8,7 @@
 
 A free, open-source ad blocker for the **Blitz.gg desktop app on Windows**. It blocks known ad requests, cleans up empty ad spaces, and runs quietly in your system tray.
 
-[**⬇️ Download for Windows**](https://github.com/Morfildor/Blitz-Ad-Shield/raw/refs/heads/main/dist/Blitz-Ad-Shield-Tray-v0.7.1.zip) · [Installation](#installation) · [Report an issue](https://github.com/Morfildor/Blitz-Ad-Shield/issues)
+[**⬇️ Download for Windows**](https://github.com/Morfildor/Blitz-Ad-Shield/raw/refs/heads/main/dist/Blitz-Ad-Shield-Tray-v0.7.2.zip) · [Installation](#installation) · [Report an issue](https://github.com/Morfildor/Blitz-Ad-Shield/issues)
 
 <sub>Windows 10/11 · No subscription · No installer · MIT License</sub>
 
@@ -34,7 +34,7 @@ Blitz Ad Shield is a small tool I made to deal with that. Launch Blitz through i
 
 ## Installation
 
-1. **[Download Blitz Ad Shield](https://github.com/Morfildor/Blitz-Ad-Shield/raw/refs/heads/main/dist/Blitz-Ad-Shield-Tray-v0.7.1.zip)** and extract the ZIP.
+1. **[Download Blitz Ad Shield](https://github.com/Morfildor/Blitz-Ad-Shield/raw/refs/heads/main/dist/Blitz-Ad-Shield-Tray-v0.7.2.zip)** and extract the ZIP.
 2. **Quit Blitz completely.** Make sure it's also closed in the Windows system tray.
 3. Open the extracted folder and double-click **`Launch-Blitz-Ad-Shield.vbs`**.
 4. Find the shield icon in your system tray. It might be tucked under the **^** hidden-icons menu.
@@ -69,7 +69,7 @@ Starting with **v0.4**, Ad Shield takes care of its own updates from this GitHub
 
 Downloads come from this repository over HTTPS and are checked against a published **SHA-256 checksum**. If GitHub is unavailable or an update fails verification, Ad Shield continues using your current version. Previous files are backed up locally.
 
-**Already using v0.5 or newer?** Your next update will install automatically after Blitz closes. With v0.5.2, Blitz can then relaunch automatically. Shield never force-closes Blitz or interrupts an active game. If Blitz keeps running in its own system tray, the update stays queued until it fully exits.
+**Already using v0.5 or newer?** Your next update will install automatically after Blitz closes. With v0.5.2, Blitz can then relaunch automatically. Shield never force-closes Blitz to install its own updates or interrupts an active game. If Blitz keeps running in its own system tray, the update stays queued until it fully exits.
 
 ## ⚙️ How it works
 
@@ -83,7 +83,7 @@ It doesn't modify game files, change your DNS settings, or install a system-wide
 
 ## Troubleshooting
 
-**Blitz updated and Shield no longer connects?** Use **Check for updates** in the tray and review the logs. If Shield itself can't start, get the latest ZIP using the download link above. Blitz may restart itself once on its first launch after one of its own updates. If that happens, fully quit Blitz (including its tray icon) and start it through Shield again.
+**Blitz updated and Shield no longer connects?** Use **Check for updates** in the tray and review the logs. If Shield itself can't start, get the latest ZIP using the download link above. When Blitz installs one of its own updates at launch, it restarts itself without Shield's private connection. Shield detects that restart, closes the unprotected Blitz it just started, and opens it again with ad blocking (once per launch). If ads still show, fully quit Blitz (including its tray icon) and start it through Shield again.
 
 **Ads are back, or Blitz went to the tray on its own?** That means Shield stopped or lost its connection. Quit Blitz from its tray icon and start it through Shield. If Shield had to fall back to the localhost port, the log says so, and the port mode reconnects after short interruptions and reports the connection phase.
 

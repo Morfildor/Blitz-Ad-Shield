@@ -113,5 +113,34 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
     finally { Remove-Item -LiteralPath $js -Force -ErrorAction SilentlyContinue }
 }
 
+Write-Host 'Blitz self-update restart detection'
+$exe = 'C:\Users\Test\AppData\Local\Programs\Blitz\Blitz.exe'
+$launch = [datetime]'2026-11-28T13:45:50'
+function New-Proc([int]$Id, [string]$Cmd, [int]$SecondsAfterLaunch, [string]$Path = $exe) {
+    [pscustomobject]@{ ProcessId = $Id; ExecutablePath = $Path; CommandLine = $Cmd; CreationDate = $launch.AddSeconds($SecondsAfterLaunch) }
+}
+$updated = New-Proc 10 ('"' + $exe + '" --updated') 16
+$helper = New-Proc 11 ('"' + $exe + '" --type=renderer --updated') 17
+$r = Select-UpdateRelaunch -Processes @($helper, $updated) -BlitzPath $exe -LaunchedAt $launch
+Assert-That ($null -ne $r -and $r.ProcessId -eq 10) 'finds the --updated main process'
+$r = Select-UpdateRelaunch -Processes @((New-Proc 12 ('"' + $exe + '"') 20)) -BlitzPath $exe -LaunchedAt $launch
+Assert-That ($null -eq $r) 'ignores a Blitz the user opened normally'
+$r = Select-UpdateRelaunch -Processes @((New-Proc 13 ('"' + $exe + '" --updated') -60)) -BlitzPath $exe -LaunchedAt $launch
+Assert-That ($null -eq $r) 'ignores a Blitz that started before Shield launched it'
+$r = Select-UpdateRelaunch -Processes @((New-Proc 14 ('"D:\Other\Blitz.exe" --updated') 16 'D:\Other\Blitz.exe')) -BlitzPath $exe -LaunchedAt $launch
+Assert-That ($null -eq $r) 'ignores a Blitz from another install path'
+$r = Select-UpdateRelaunch -Processes @((New-Proc 15 ('"' + $exe + '" --updated-foo') 16)) -BlitzPath $exe -LaunchedAt $launch
+Assert-That ($null -eq $r) 'matches the --updated flag exactly'
+$r = Select-UpdateRelaunch -Processes @() -BlitzPath $exe -LaunchedAt $launch
+Assert-That ($null -eq $r) 'no processes, no relaunch'
+$old = New-Proc 16 ('"' + $exe + '"') -60
+$since = @(Select-BlitzProcessesSince -Processes @($old, $updated, $helper) -BlitzPath $exe -LaunchedAt $launch)
+Assert-That ($since.Count -eq 2 -and @($since.ProcessId) -notcontains 16) 'only processes started after the launch are closed'
+$script:UpdateRestartUsed = $true
+Assert-That ((Invoke-UpdateRestart -BlitzPath $exe -LaunchedAt (Get-Date)) -eq $false) 'restarts at most once per run'
+$script:UpdateRestartUsed = $false
+Assert-That ((Invoke-UpdateRestart -BlitzPath $exe -LaunchedAt (Get-Date).AddMinutes(-10)) -eq $false) 'never acts outside the startup window'
+Assert-That (([IO.File]::ReadAllText((Join-Path $root 'Blitz-Ad-Shield.ps1')) -cmatch '[^\x00-\x7F]') -eq $false) 'worker is ASCII-only'
+
 if ($script:Failed -gt 0) { Write-Host "`n$($script:Failed) check(s) failed." -ForegroundColor Red; exit 1 }
 Write-Host "`nAll checks passed." -ForegroundColor Green

@@ -2,6 +2,11 @@
 
 All notable changes to Blitz Ad Shield are documented here.
 
+## [0.7.2] - 2026-11-28
+
+### Fixed
+- Ads returned on the first launch after Blitz installed one of its own updates. Blitz restarts itself as `Blitz.exe --updated`, and that process does not inherit the private pipe. Shield now detects this restart in the first minutes after it launched Blitz, closes only that unprotected Blitz, and launches it again through the pipe, once per launch.
+
 ## [0.7.1] - 2026-11-09
 
 ### Changed
