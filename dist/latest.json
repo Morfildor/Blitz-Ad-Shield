@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "version": "0.7.2",
-  "url": "https://raw.githubusercontent.com/Morfildor/Blitz-Ad-Shield/main/dist/Blitz-Ad-Shield-Tray-v0.7.2.zip",
-  "sha256": "c6abf487f4e3cd9fb2a2728585cb5b6e9b5eec4ce3dbb5c90619074201d6433d",
-  "size": 95121
+  "version": "0.8.0",
+  "url": "https://raw.githubusercontent.com/Morfildor/Blitz-Ad-Shield/main/dist/Blitz-Ad-Shield-Tray-v0.8.0.zip",
+  "sha256": "63b9c2929040d250fb3b9263c49e3f417343157b4d8b319b622721151b3464b3",
+  "size": 108046
 }
