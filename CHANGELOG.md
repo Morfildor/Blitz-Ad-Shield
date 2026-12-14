@@ -2,6 +2,27 @@
 
 All notable changes to Blitz Ad Shield are documented here.
 
+## [0.8.0] - 2026-12-14
+
+### Changed
+- Ad requests are now blocked by intercepting only the URLs on the block list (`Fetch.enable` with patterns) instead of asking Blitz to report every network request. In a test session this cut the traffic between Blitz and Shield from about 2,400 messages (3.7 MB) to about 50 in the first 35 seconds, with the same requests blocked. If interception is refused, Shield falls back to the previous method by itself; `-LegacyBlocking` forces it.
+- Faster start: the launcher no longer waits for an update check before opening Blitz. A downloaded update is still installed first; the check for new versions now runs in the background about 20 seconds after start. With nothing to install, the launcher opens the tray directly.
+- Shield's compiled helpers are cached in `%LOCALAPPDATA%\BlitzAdShield\Cache`, saving a compile on every start.
+- New tray menu in Blitz's colours with a status header (Protected, Ready, Reconnecting, Not protected, ...), the number of blocked ad requests, and a status badge on the tray icon. Left-click opens the menu too. Follows the Windows light or dark app theme.
+- Clearer prompts: plain dialogs with named buttons instead of Yes/No message boxes, and worker log lines with timestamps and plain wording.
+- If Blitz is already running without Shield, Shield now offers to restart it with ad blocking instead of failing with an error. Shield still never closes Blitz unless you choose that.
+- Starting Shield a second time no longer does nothing: it shows the running status, or starts Blitz if Shield was idle.
+- When Blitz quits, Shield notices within about five seconds instead of up to thirty.
+
+### Fixed
+- When Blitz kept running after Shield lost its connection, the tray reported a clean stop. It now shows **Not protected** and offers a restart.
+- The log folder grew without limit. Shield keeps the 15 most recent sessions (30 days at most) and the three most recent update backups.
+- `updater.log` was written as UTF-16 and unreadable in some editors. It is now UTF-8 with timestamps.
+
+### Added
+- `-Mode Install` for the updater: installs an already downloaded update without using the network.
+- `tests/Test-Tray.ps1`: checks that the tray still understands every status line the worker prints, plus log clean-up, run in CI.
+
 ## [0.7.2] - 2026-11-28
 
 ### Fixed

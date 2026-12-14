@@ -11,7 +11,10 @@ param(
     # Kill switch: attach to pages without pausing them first (pre-0.6 behaviour).
     [switch]$LegacyAttach,
     # Use a local TCP debugging port instead of the private pipe (the pre-0.7 behaviour).
-    [switch]$UsePort
+    [switch]$UsePort,
+    # Kill switch: block with Network.setBlockedURLs, which makes Chromium report every
+    # request to Shield (the pre-0.8 behaviour), instead of intercepting only ad requests.
+    [switch]$LegacyBlocking
 )
 
 $ErrorActionPreference = 'Stop'
@@ -86,10 +89,35 @@ $script:Buffer = [byte[]]::new(65536)
 $script:Cancel = [Threading.CancellationToken]::None
 $script:CommandNames = @{}
 $script:BlocksObserved = 0
+$script:BlocksReported = 0
+$script:LastBlockReport = [DateTime]::MinValue
 $script:PagesAttached = 0
+# Command id -> session, for Fetch.enable calls that have not been answered yet.
+$script:FetchPending = @{}
+$script:FetchFallbackWarned = $false
+# Fetch.enable patterns never change, so build them once.
+$script:FetchPatterns = @($BlockedUrlPatterns | ForEach-Object { @{ urlPattern = $_ } })
+# Exit code 2: Shield lost Blitz while Blitz kept running without ad blocking.
+$script:ExitCode = 0
 $script:HostsSeen = @{}
 $script:ConnectionPhase = 'starting'
 $script:Utf8 = [Text.UTF8Encoding]::new($false)
+
+# Status lines carry the time: the tray reads them, and so do people reading logs.
+function Write-Log {
+    param([string]$Message, [string]$Color = '')
+    $line = '{0:HH:mm:ss} {1}' -f (Get-Date), $Message
+    if ($Color) { Write-Host $line -ForegroundColor $Color } else { Write-Host $line }
+}
+
+# At most one progress line every 15 seconds, and only when the count moved.
+function Write-BlockProgress {
+    if ($script:BlocksObserved -eq $script:BlocksReported) { return }
+    if (((Get-Date) - $script:LastBlockReport).TotalSeconds -lt 15) { return }
+    $script:BlocksReported = $script:BlocksObserved
+    $script:LastBlockReport = Get-Date
+    Write-Log "Blocked $($script:BlocksObserved) ad requests so far."
+}
 
 # ---------------------------------------------------------------------------
 # CDP transport
@@ -154,15 +182,50 @@ function Receive-CdpMessage {
 # ---------------------------------------------------------------------------
 # Message handling
 #
-# Network.enable makes Chromium emit an event for every request and response.
-# Parsing each one with ConvertFrom-Json is the dominant cost in PowerShell, so
-# messages are classified from their first characters and only the few we act
-# on are parsed. Blocked requests are counted from the raw text, with no parse.
+# Ad requests are intercepted with the Fetch domain: Chromium pauses only the
+# requests that match the block list and tells Shield about those alone, and
+# Shield fails each one. Nothing is reported for ordinary traffic, so Shield is
+# idle while Blitz runs. (Network.setBlockedURLs only works with Network.enable,
+# which reports every request and response: megabytes per minute. It stays
+# available behind -LegacyBlocking and as an automatic fallback.)
+# Messages are classified from their first characters; only a few are parsed.
 # ---------------------------------------------------------------------------
 function Test-MessageHead {
     param([string]$Raw, [string]$Needle)
     $window = [Math]::Min(160, $Raw.Length)
     return $Raw.IndexOf($Needle, 0, $window, [StringComparison]::Ordinal) -ge 0
+}
+
+function Enable-LegacyBlocking {
+    param([string]$SessionId)
+    Send-CdpCommand -Method 'Network.enable' -SessionId $SessionId
+    Send-CdpCommand -Method 'Network.setBlockedURLs' -Params @{ urls = $BlockedUrlPatterns } -SessionId $SessionId
+}
+
+# A paused ad request. It must always be answered, or that one request would hang.
+function Stop-AdRequest {
+    param([Parameter(Mandatory = $true)][string]$Raw)
+    $requestId = ''
+    $session = ''
+    # The two ids sit at fixed places, so the common case needs no JSON parse.
+    $head = [regex]::Match($Raw, '^\{"method":"Fetch\.requestPaused","params":\{"requestId":"([^"\\]+)"')
+    $tail = [regex]::Match($Raw, '"sessionId":"([^"\\]+)"\}$')
+    if ($head.Success -and $tail.Success) {
+        $requestId = $head.Groups[1].Value
+        $session = $tail.Groups[1].Value
+    } else {
+        $message = $Raw | ConvertFrom-Json
+        $requestId = [string]$message.params.requestId
+        if ($message.PSObject.Properties.Name -contains 'sessionId') { $session = [string]$message.sessionId }
+    }
+    if (-not $requestId) { return }
+    Send-CdpCommand -Method 'Fetch.failRequest' -Params @{ requestId = $requestId; errorReason = 'BlockedByClient' } -SessionId $session
+    $script:BlocksObserved++
+    if ($DebugLog) {
+        $url = [regex]::Match($Raw, '"request":\{"url":"([^"\\]{1,200})')
+        if ($url.Success) { Write-Log "Blocked #$($script:BlocksObserved): $($url.Groups[1].Value)" }
+        else { Write-Log "Blocked request #$($script:BlocksObserved)" }
+    }
 }
 
 function Initialize-CdpTarget {
@@ -175,7 +238,7 @@ function Initialize-CdpTarget {
     try {
         if ($type -in @('page', 'iframe')) {
             $script:PagesAttached++
-            if ($DebugLog) { Write-Host "Attached to ${type}: $($params.targetInfo.url)" }
+            if ($DebugLog) { Write-Log "Attached to ${type}: $($params.targetInfo.url)" }
 
             # Cover frames nested inside this one, then apply rules before it can load.
             Send-CdpCommand -Method 'Target.setAutoAttach' -SessionId $session -Params @{
@@ -183,8 +246,14 @@ function Initialize-CdpTarget {
                 waitForDebuggerOnStart = (-not $LegacyAttach)
                 flatten = $true
             }
-            Send-CdpCommand -Method 'Network.enable' -SessionId $session
-            Send-CdpCommand -Method 'Network.setBlockedURLs' -Params @{ urls = $BlockedUrlPatterns } -SessionId $session
+            if ($LegacyBlocking) {
+                Enable-LegacyBlocking -SessionId $session
+            } else {
+                Send-CdpCommand -Method 'Fetch.enable' -Params @{ patterns = $script:FetchPatterns } -SessionId $session
+                $script:FetchPending[[string]$script:Sequence] = $session
+                # Host inspection is a diagnostic that needs the full request stream.
+                if ($InspectHosts) { Send-CdpCommand -Method 'Network.enable' -SessionId $session }
+            }
             if (-not $NoCosmetic -and $type -eq 'page') {
                 Send-CdpCommand -Method 'Page.enable' -SessionId $session
                 Send-CdpCommand -Method 'Page.addScriptToEvaluateOnNewDocument' -Params @{ source = $CosmeticScript } -SessionId $session
@@ -194,7 +263,7 @@ function Initialize-CdpTarget {
                 }
             }
             if ($script:PagesAttached -eq 1) {
-                Write-Host 'Blitz page attached. Ads should now be blocked; open a build page to check.' -ForegroundColor Green
+                Write-Log 'Blitz window attached. Ad blocking is active.' 'Green'
             }
         }
     }
@@ -215,25 +284,50 @@ function Invoke-CdpMessage {
         $end = $Raw.IndexOfAny([char[]]@(',', '}'), 6)
         $key = $null
         if ($end -gt 6) { $key = $Raw.Substring(6, $end - 6) }
+        $fetchSession = $null
+        if ($key -and $script:FetchPending.ContainsKey($key)) {
+            $fetchSession = $script:FetchPending[$key]
+            $script:FetchPending.Remove($key)
+        }
         if ($Raw.IndexOf('"error"', [StringComparison]::Ordinal) -ge 0) {
             $message = $Raw | ConvertFrom-Json
             if ($message.PSObject.Properties.Name -contains 'error') {
                 $methodName = 'CDP command'
                 if ($key -and $script:CommandNames.ContainsKey($key)) { $methodName = $script:CommandNames[$key] }
-                Write-Warning "$methodName failed: $($message.error.message)"
+                $detail = [string]$message.error.message
+                if ($detail -match '(?i)session with given id not found') {
+                    # A target that closed before it answered is routine, not a fault.
+                    if ($DebugLog) { Write-Log "$methodName skipped: its target already closed." }
+                }
+                elseif ($null -ne $fetchSession) {
+                    # This Blitz build cannot intercept here: block the older way instead.
+                    if (-not $script:FetchFallbackWarned) {
+                        $script:FetchFallbackWarned = $true
+                        Write-Warning "Request interception is unavailable ($detail). Using the older blocking method."
+                    }
+                    Enable-LegacyBlocking -SessionId $fetchSession
+                }
+                else {
+                    Write-Warning "$methodName failed: $detail"
+                }
             }
         }
         if ($key) { [void]$script:CommandNames.Remove($key) }
         return
     }
 
-    if (Test-MessageHead $Raw '"Target.attachedToTarget"') {
+    if (Test-MessageHead $Raw '"Fetch.requestPaused"') {
+        Stop-AdRequest -Raw $Raw
+    }
+    elseif (Test-MessageHead $Raw '"Target.attachedToTarget"') {
         Initialize-CdpTarget -Message ($Raw | ConvertFrom-Json)
     }
     elseif (Test-MessageHead $Raw '"Network.loadingFailed"') {
-        if ($Raw.IndexOf('ERR_BLOCKED_BY_CLIENT', [StringComparison]::Ordinal) -ge 0) {
+        # Only reached with the older blocking method.
+        if ($Raw.IndexOf('ERR_BLOCKED_BY_CLIENT', [StringComparison]::Ordinal) -ge 0 -or
+            $Raw.IndexOf('"blockedReason":"inspector"', [StringComparison]::Ordinal) -ge 0) {
             $script:BlocksObserved++
-            if ($DebugLog) { Write-Host "Blocked request #$($script:BlocksObserved)" }
+            if ($DebugLog) { Write-Log "Blocked request #$($script:BlocksObserved)" }
         }
     }
     elseif ($InspectHosts -and (Test-MessageHead $Raw '"Network.requestWillBeSent"')) {
@@ -242,7 +336,7 @@ function Invoke-CdpMessage {
             $hostName = ([uri]$message.params.request.url).Host.ToLowerInvariant()
             if ($hostName -and -not $script:HostsSeen.ContainsKey($hostName)) {
                 $script:HostsSeen[$hostName] = $true
-                Write-Host "Network host: $hostName"
+                Write-Log "Network host: $hostName"
             }
         } catch { }
     }
@@ -282,9 +376,7 @@ function Get-ShieldVersion {
 
 function Connect-Blitz {
     param([uri]$WebSocketUri, [int]$Port)
-    $script:CommandNames.Clear()
-    $script:Sequence = 0
-    $script:PagesAttached = 0
+    Reset-SessionState
     $script:Socket = [Net.WebSockets.ClientWebSocket]::new()
     # Recent Chromium builds may reject a CDP WebSocket with no Origin.
     # Match the exact localhost-only origin enabled by our launch flag.
@@ -448,7 +540,7 @@ public sealed class CdpPipe : IDisposable
 
     void ReadLoop()
     {
-        byte[] buffer = new byte[16384];
+        byte[] buffer = new byte[65536];
         MemoryStream pending = new MemoryStream();
         try
         {
@@ -456,14 +548,27 @@ public sealed class CdpPipe : IDisposable
             {
                 int n = fromChild.Read(buffer, 0, buffer.Length);
                 if (n <= 0) break;
-                for (int i = 0; i < n; i++)
+                int start = 0;
+                while (start < n)
                 {
-                    if (buffer[i] == 0)
+                    // Messages end with a NUL byte: copy whole runs, not single bytes.
+                    int end = Array.IndexOf(buffer, (byte)0, start, n - start);
+                    if (end < 0)
                     {
+                        pending.Write(buffer, start, n - start);
+                        break;
+                    }
+                    if (pending.Length == 0)
+                    {
+                        inbox.Add(Encoding.UTF8.GetString(buffer, start, end - start));
+                    }
+                    else
+                    {
+                        pending.Write(buffer, start, end - start);
                         inbox.Add(Encoding.UTF8.GetString(pending.GetBuffer(), 0, (int)pending.Length));
                         pending.SetLength(0);
                     }
-                    else pending.WriteByte(buffer[i]);
+                    start = end + 1;
                 }
             }
         }
@@ -507,7 +612,35 @@ public sealed class CdpPipe : IDisposable
 }
 '@
 
+# Compiling the type costs most of a second on every launch, so the compiled
+# assembly is kept next to the logs, named after a hash of its source. Anything
+# wrong with the cache just means compiling in memory, as before.
 function Initialize-PipeType {
+    if ('CdpPipe' -as [type]) { return }
+    $cached = $null
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = [BitConverter]::ToString($sha.ComputeHash($script:Utf8.GetBytes($PipeSource))).Replace('-', '').Substring(0, 16) }
+        finally { $sha.Dispose() }
+        $cacheDir = Join-Path $env:LOCALAPPDATA 'BlitzAdShield\Cache'
+        $cached = Join-Path $cacheDir "CdpPipe-$hash.dll"
+        if ([IO.File]::Exists($cached)) {
+            [void][Reflection.Assembly]::LoadFrom($cached)
+            if ('CdpPipe' -as [type]) { return }
+        }
+        [void][IO.Directory]::CreateDirectory($cacheDir)
+        Get-ChildItem -LiteralPath $cacheDir -Filter 'CdpPipe-*' -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+        $building = Join-Path $cacheDir ("CdpPipe-build-" + [guid]::NewGuid().ToString('N') + '.dll')
+        try {
+            Add-Type -TypeDefinition $PipeSource -Language CSharp -OutputAssembly $building -OutputType Library -ErrorAction Stop
+            Move-Item -LiteralPath $building -Destination $cached -Force -ErrorAction Stop
+        }
+        finally { Remove-Item -LiteralPath $building -Force -ErrorAction SilentlyContinue }
+        [void][Reflection.Assembly]::LoadFrom($cached)
+        if ('CdpPipe' -as [type]) { return }
+    }
+    catch { }
     if ('CdpPipe' -as [type]) { return }
     Add-Type -TypeDefinition $PipeSource -Language CSharp
 }
@@ -524,9 +657,14 @@ $script:UpdateRestartUsed = $false
 $script:RestartAfterUpdate = $false
 
 function Get-BlitzProcessInfo {
-    @(Get-CimInstance -ClassName Win32_Process -Filter "Name='Blitz.exe'" -ErrorAction SilentlyContinue |
+    # -Related also returns anything that mentions Blitz, such as its updater or installer.
+    param([switch]$Related)
+    $filter = "Name='Blitz.exe'"
+    if ($Related) { $filter = "Name LIKE '%blitz%' OR ExecutablePath LIKE '%blitz%' OR CommandLine LIKE '%blitz%'" }
+    @(Get-CimInstance -ClassName Win32_Process -Filter $filter -ErrorAction SilentlyContinue |
         ForEach-Object {
             [pscustomobject]@{
+                Name           = [string]$_.Name
                 ProcessId      = [int]$_.ProcessId
                 ExecutablePath = [string]$_.ExecutablePath
                 CommandLine    = [string]$_.CommandLine
@@ -561,6 +699,18 @@ function Select-UpdateRelaunch {
     return $found[0]
 }
 
+# True while Blitz, its updater or its installer is running. Shield's own processes
+# (whose command lines name the Blitz-Ad-Shield scripts) do not count.
+function Test-BlitzActivity {
+    param([object[]]$Processes)
+    foreach ($process in $Processes) {
+        if ($null -eq $process) { continue }
+        $text = '{0} {1} {2}' -f $process.Name, $process.ExecutablePath, $process.CommandLine
+        if ($text -match '(?i)blitz' -and $text -notmatch '(?i)blitz[-_ ]?ad[-_ ]?shield') { return $true }
+    }
+    return $false
+}
+
 # Called after the pipe closed. True when Blitz restarted itself after an update and
 # that unprotected instance was closed, so the caller should launch Blitz again.
 function Invoke-UpdateRestart {
@@ -568,19 +718,26 @@ function Invoke-UpdateRestart {
     if ($script:UpdateRestartUsed) { return $false }
     if (((Get-Date) - $LaunchedAt).TotalSeconds -gt $script:UpdateRestartWindowSeconds) { return $false }
 
-    # The updater patches files for several seconds before the new Blitz appears.
+    # The updater patches files for several seconds before the new Blitz appears, so
+    # keep looking for up to 30 seconds while anything of Blitz is still running.
+    # Five quiet seconds in a row mean the user simply quit Blitz: stop waiting.
     $script:ConnectionPhase = 'checking whether Blitz restarted itself after an update'
     $relaunch = $null
+    $quiet = 0
     $deadline = (Get-Date).AddSeconds(30)
     while ($null -eq $relaunch -and (Get-Date) -lt $deadline) {
-        $relaunch = Select-UpdateRelaunch -Processes (Get-BlitzProcessInfo) -BlitzPath $BlitzPath -LaunchedAt $LaunchedAt
-        if ($null -eq $relaunch) { Start-Sleep -Milliseconds 1000 }
+        $related = Get-BlitzProcessInfo -Related
+        $relaunch = Select-UpdateRelaunch -Processes $related -BlitzPath $BlitzPath -LaunchedAt $LaunchedAt
+        if ($null -ne $relaunch) { break }
+        if (Test-BlitzActivity -Processes $related) { $quiet = 0 } else { $quiet++ }
+        if ($quiet -ge 5) { break }
+        Start-Sleep -Milliseconds 1000
     }
     if ($null -eq $relaunch) { return $false }
 
     $script:UpdateRestartUsed = $true
-    Write-Host 'Blitz restarted itself to finish installing an update, without the private connection.'
-    Write-Host 'Reconnecting to Blitz: restarting it through Shield so ads stay blocked...'
+    Write-Log 'Blitz restarted itself to finish installing an update, without the private connection.'
+    Write-Log 'Reconnecting to Blitz: restarting it through Shield so ads stay blocked...'
     # Let the updated Blitz finish starting before it is closed.
     $age = ((Get-Date) - $relaunch.CreationDate).TotalSeconds
     if ($age -lt 8) { Start-Sleep -Milliseconds ([int]((8 - $age) * 1000)) }
@@ -601,6 +758,13 @@ function Invoke-UpdateRestart {
     return $true
 }
 
+function Reset-SessionState {
+    $script:CommandNames.Clear()
+    $script:FetchPending.Clear()
+    $script:Sequence = 0
+    $script:PagesAttached = 0
+}
+
 # Runs one Blitz session over the private pipe.
 # Returns $false only if Blitz could not be started this way (the caller may fall
 # back to the TCP port). Returns $true once Blitz was started and the session ended.
@@ -609,9 +773,7 @@ function Start-PipeSession {
 
     try {
         Initialize-PipeType
-        $script:CommandNames.Clear()
-        $script:Sequence = 0
-        $script:PagesAttached = 0
+        Reset-SessionState
         $script:ConnectionPhase = 'launching Blitz over a private pipe'
         $launchedAt = Get-Date
         $script:Pipe = [CdpPipe]::Launch($BlitzPath, '--remote-debugging-pipe --remote-debugging-io-pipes={READ},{WRITE}')
@@ -625,8 +787,7 @@ function Start-PipeSession {
     $pipe = $script:Pipe
     $received = $false
     $exited = $false
-    Write-Host 'Launched Blitz with a private connection (no network debugging port).'
-    Write-Host 'If Shield stops, Blitz closes its window to the tray and ads return until it is restarted through Shield.'
+    Write-Log 'Launched Blitz with a private connection (no network debugging port).'
     try {
         Send-CdpCommand -Method 'Target.setAutoAttach' -Params @{
             autoAttach = $true
@@ -638,15 +799,17 @@ function Start-PipeSession {
             if ($pipe.TryReceive(1000, [ref]$message)) {
                 if (-not $received) {
                     $received = $true
-                    Write-Host 'Connected. Blocking known advertising networks...' -ForegroundColor Green
+                    Write-Log 'Connected to Blitz. Ad blocking is on.' 'Green'
                 }
                 # A failure here must never end the worker: Blitz would close with it.
                 try { Invoke-CdpMessage -Raw $message }
                 catch { Write-Warning ('Skipped a message that could not be handled: {0}' -f $_.Exception.Message) }
             }
             elseif ($pipe.Closed) { break }
+            Write-BlockProgress
         }
         $script:ConnectionPhase = 'waiting for Blitz to exit'
+        Write-Log 'Blitz closed its connection. Checking whether it quit or is restarting...'
         $exited = $pipe.WaitForChildExit(15000)
     }
     finally {
@@ -666,9 +829,10 @@ function Start-PipeSession {
         for ($i = 0; $i -lt 10 -and (Get-Process -Name Blitz -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 500 }
     }
     if (Get-Process -Name Blitz -ErrorAction SilentlyContinue) {
-        Write-Host 'Shield is no longer connected, but Blitz is still running (it may have restarted itself). Close Blitz fully and start it through Shield to block ads again.'
+        $script:ExitCode = 2
+        Write-Log 'Blitz is still running, but without ad blocking (it may have restarted itself). Restart Blitz through Shield to block ads again.'
     } else {
-        Write-Host 'Blitz is closed. Disconnecting the blocker.'
+        Write-Log 'Blitz has quit. Ad blocking stopped with it.'
     }
     return $true
 }
@@ -681,7 +845,7 @@ function Start-PortSession {
     if ($Port -lt 1024 -or $Port -gt 65535) { throw 'Port must be 1024-65535, or 0 for an automatic port.' }
 
     $debugUrl = "http://127.0.0.1:$Port/json/version"
-    Write-Host "Launching Blitz with localhost-only debug port $Port ..."
+    Write-Log "Launching Blitz with localhost-only debug port $Port ..."
     $script:ConnectionPhase = 'launching Blitz'
 
     # Launch Blitz just once. Reconnecting the blocker must never restart or terminate the app.
@@ -702,7 +866,7 @@ function Start-PortSession {
         # launch time to settle, but exit cleanly after a connected session closes.
         $running = @(Get-Process -Name Blitz -ErrorAction SilentlyContinue).Count -gt 0
         if (-not $running -and ($hasConnected -or (Get-Date) -gt $startupDeadline)) {
-            Write-Host 'Blitz is closed. Disconnecting the blocker.'
+            Write-Log 'Blitz has quit. Ad blocking stopped with it.'
             break
         }
         try {
@@ -719,9 +883,9 @@ function Start-PortSession {
             Connect-Blitz -WebSocketUri $webSocketUri -Port $Port
 
             if ($hasConnected) {
-                Write-Host 'Reconnected to Blitz. Blocking known advertising networks...' -ForegroundColor Green
+                Write-Log 'Reconnected to Blitz. Ad blocking is on.' 'Green'
             } else {
-                Write-Host 'Connected. Blocking known advertising networks...' -ForegroundColor Green
+                Write-Log 'Connected to Blitz. Ad blocking is on.' 'Green'
             }
             $hasConnected = $true
             $lastConnectedAt = Get-Date
@@ -729,11 +893,18 @@ function Start-PortSession {
             while ($script:Socket.State -eq [Net.WebSockets.WebSocketState]::Open) {
                 $raw = Receive-CdpMessage
                 if (-not $raw) { break }
-                Invoke-CdpMessage -Raw $raw
+                # One bad message must not drop the connection and force a reconnect.
+                try { Invoke-CdpMessage -Raw $raw }
+                catch [Net.WebSockets.WebSocketException] { throw }
+                catch {
+                    if ($script:Socket.State -ne [Net.WebSockets.WebSocketState]::Open) { throw }
+                    Write-Warning ('Skipped a message that could not be handled: {0}' -f $_.Exception.Message)
+                }
+                Write-BlockProgress
             }
 
             if (-not (Get-Process -Name Blitz -ErrorAction SilentlyContinue)) {
-                Write-Host 'Blitz is closed. Disconnecting the blocker.'
+                Write-Log 'Blitz has quit. Ad blocking stopped with it.'
                 break
             }
             throw 'Chromium closed the WebSocket connection.'
@@ -752,7 +923,7 @@ function Start-PortSession {
             if ($failures -ge $maxFailures) {
                 throw ("Unable to keep the Chromium WebSocket connected after {0} attempts. Last failure during {1}: {2}" -f $maxFailures, $phase, $reason)
             }
-            Write-Host 'Reconnecting to Blitz...'
+            Write-Log 'Reconnecting to Blitz...'
         }
         finally {
             if ($null -ne $script:Socket) {
@@ -773,21 +944,25 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 # ---------------------------------------------------------------------------
 Write-Host ''
 Write-Host "Blitz Ad Shield v$(Get-ShieldVersion)" -ForegroundColor Cyan
-Write-Host 'Local Chromium request blocker + optional ad-slot hiding.'
-if ($UsePort) {
-    Write-Host 'In console mode, leave this window running; press Ctrl+C to stop blocking.'
-} else {
-    Write-Host 'In console mode, leave this window running; Ctrl+C stops blocking (Blitz then closes to its tray).'
+Write-Host 'Blocks ad requests and hides ad slots in the Blitz desktop app. Nothing is installed or modified.'
+if ([Environment]::UserInteractive -and -not [Console]::IsOutputRedirected) {
+    if ($UsePort) {
+        Write-Host 'Leave this window open while you use Blitz. Press Ctrl+C to stop blocking.'
+    } else {
+        Write-Host 'Leave this window open while you use Blitz. Ctrl+C stops blocking, and Blitz then hides to its tray.'
+    }
 }
 Write-Host ''
 
 if (-not (Test-Path -LiteralPath $BlitzPath -PathType Leaf)) {
-    throw "Blitz.exe was not found: $BlitzPath`nPass -BlitzPath 'C:\path\to\Blitz.exe' if installed elsewhere."
+    Write-Host "Error: Blitz.exe was not found at $BlitzPath. Pass -BlitzPath 'C:\path\to\Blitz.exe' if Blitz is installed somewhere else." -ForegroundColor Red
+    exit 1
 }
 
-# Never terminate a Blitz that Shield did not start, Riot, or any other process.
+# The worker never closes a Blitz it did not start. (The tray app offers to, and asks first.)
 if (Get-Process -Name Blitz -ErrorAction SilentlyContinue) {
-    throw 'Blitz is already running. Fully exit Blitz from the system tray and try again. Shield never closes a Blitz it did not start.'
+    Write-Host 'Error: Blitz is already running. Quit Blitz from its system tray icon, then start it through Shield.' -ForegroundColor Red
+    exit 1
 }
 
 try {
@@ -815,6 +990,7 @@ finally {
     if ($null -ne $script:Socket) {
         try { $script:Socket.Dispose() } catch { }
     }
-    Write-Host "Disconnected. Observed blocked requests: $($script:BlocksObserved)."
-    Write-Host 'Blitz was not modified. Restart Blitz normally to run without this tool.'
+    if ($script:BlocksObserved -eq 1) { Write-Log 'Session ended. Blocked 1 ad request.' }
+    else { Write-Log "Session ended. Blocked $($script:BlocksObserved) ad requests." }
 }
+exit $script:ExitCode

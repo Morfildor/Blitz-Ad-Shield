@@ -1,13 +1,16 @@
 # Blitz Ad Shield updater. Windows PowerShell 5.1.
 # Uses the project-owned HTTPS manifest and SHA-256 checksum.
 # Stage mode downloads updates without touching a running session.
+# Install mode only installs an update that is already downloaded; it never uses the network.
 [CmdletBinding()]
 param(
-    [ValidateSet('Apply','Stage')][string]$Mode = 'Apply',
+    [ValidateSet('Apply','Stage','Install')][string]$Mode = 'Apply',
     [string]$InstallDir = $PSScriptRoot
 )
 
 $ErrorActionPreference = 'Stop'
+# The download progress bar slows Invoke-WebRequest down considerably in Windows PowerShell.
+$ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -201,6 +204,10 @@ function Install-Pending {
         Remove-Item -LiteralPath $script:PendingMetadata -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
         Write-Output "Installed Blitz Ad Shield v$version. Previous files saved in $backup"
+        # Keep the three most recent backups; older ones only take up space.
+        Get-ChildItem -LiteralPath $script:UpdateDir -Directory -Filter 'backup-*' -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending | Select-Object -Skip 3 |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
     catch {
         foreach ($name in $script:Files) {
@@ -230,13 +237,23 @@ try {
     $installedVersion = Get-InstalledVersion
     $pending = Read-Pending
 
-    if ($Mode -eq 'Apply' -and $null -ne $pending) {
+    if ($Mode -ne 'Stage' -and $null -ne $pending) {
         $pendingVersion = Confirm-Manifest -Manifest $pending
-        if ($pendingVersion -gt $installedVersion -and -not (Get-Process -Name Blitz -ErrorAction SilentlyContinue)) {
+        if ($pendingVersion -le $installedVersion) {
+            # Already installed (or older): nothing left to do with this download.
+            Remove-Item -LiteralPath $script:PendingMetadata -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $script:UpdateDir "pending-$pendingVersion.zip") -Force -ErrorAction SilentlyContinue
+            $pending = $null
+        }
+        elseif (-not (Get-Process -Name Blitz -ErrorAction SilentlyContinue)) {
             Install-Pending -Manifest $pending
             $installedVersion = Get-InstalledVersion
+            if ($Mode -eq 'Install' -and $installedVersion -ge $pendingVersion) {
+                Write-UpdateStatus -State 'installed' -LatestVersion ([string]$pendingVersion)
+            }
         }
     }
+    if ($Mode -eq 'Install') { exit 0 }
 
     try {
         $cacheBust = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -268,7 +285,8 @@ try {
     }
 }
 catch {
-    Write-UpdateStatus -State 'error'
+    # Install mode made no network check, so it leaves the last check's status alone.
+    if ($Mode -ne 'Install') { Write-UpdateStatus -State 'error' }
     Write-Warning "Updater could not finish: $($_.Exception.Message)"
 }
 finally {

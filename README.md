@@ -8,7 +8,7 @@
 
 A free, open-source ad blocker for the **Blitz.gg desktop app on Windows**. It blocks known ad requests, cleans up empty ad spaces, and runs quietly in your system tray.
 
-[**⬇️ Download for Windows**](https://github.com/Morfildor/Blitz-Ad-Shield/raw/refs/heads/main/dist/Blitz-Ad-Shield-Tray-v0.7.2.zip) · [Installation](#installation) · [Report an issue](https://github.com/Morfildor/Blitz-Ad-Shield/issues)
+[**⬇️ Download for Windows**](https://github.com/Morfildor/Blitz-Ad-Shield/raw/refs/heads/main/dist/Blitz-Ad-Shield-Tray-v0.8.0.zip) · [Installation](#installation) · [Report an issue](https://github.com/Morfildor/Blitz-Ad-Shield/issues)
 
 <sub>Windows 10/11 · No subscription · No installer · MIT License</sub>
 
@@ -34,14 +34,16 @@ Blitz Ad Shield is a small tool I made to deal with that. Launch Blitz through i
 
 ## Installation
 
-1. **[Download Blitz Ad Shield](https://github.com/Morfildor/Blitz-Ad-Shield/raw/refs/heads/main/dist/Blitz-Ad-Shield-Tray-v0.7.2.zip)** and extract the ZIP.
+1. **[Download Blitz Ad Shield](https://github.com/Morfildor/Blitz-Ad-Shield/raw/refs/heads/main/dist/Blitz-Ad-Shield-Tray-v0.8.0.zip)** and extract the ZIP.
 2. **Quit Blitz completely.** Make sure it's also closed in the Windows system tray.
 3. Open the extracted folder and double-click **`Launch-Blitz-Ad-Shield.vbs`**.
 4. Find the shield icon in your system tray. It might be tucked under the **^** hidden-icons menu.
 
 That's it. Blitz launches with Ad Shield running in the background. You don't need to keep a command window open, just leave the shield running in your tray.
 
-**Tray controls:** Right-click the shield icon for **Start protection**, **Stop protection**, **Check for updates**, **Open logs folder**, and **Exit Shield**. You can also turn **Restart Blitz after updates** on or off. The menu shows your installed version, update status, and last check time. If you stop or exit Shield while Blitz is open, Shield asks first, because Blitz then closes its window to the tray and ads come back until you restart it through Shield.
+**Tray controls:** Click the shield icon (left or right button) to open its menu. The top of the menu shows the current status (**Protected**, **Ready**, **Not protected** and so on) and how many ad requests were blocked this session; the icon carries a matching coloured badge. Below that are **Start Blitz with ad blocking** / **Stop ad blocking**, an **Updates** submenu (update status, last check time, installed version, **Check for updates now**, and the **Restart Blitz after updates** option), **Open logs folder**, and **Exit Shield**. If you stop or exit Shield while Blitz is open, Shield asks first, because Blitz then closes its window to the tray and ads come back until you restart it through Shield.
+
+**Blitz already open?** If Blitz was started without Shield, the tray says **Not protected** and offers to restart Blitz with ad blocking. Shield only closes Blitz when you choose that.
 
 **Requirements:** Windows 10 or 11, Windows PowerShell 5.1, and the Blitz.gg desktop app.
 
@@ -62,10 +64,10 @@ If Blitz is installed somewhere unusual, start `Blitz-Ad-Shield-Tray.ps1` in Pow
 
 Starting with **v0.4**, Ad Shield takes care of its own updates from this GitHub repository.
 
-- **On launch:** Shield checks GitHub and installs any available update before starting Blitz.
-- **While you're playing:** It checks again every six hours and downloads newer releases quietly.
+- **On launch:** Shield installs an update it has already downloaded, then starts Blitz straight away. It no longer waits for GitHub before starting.
+- **While you're playing:** It checks GitHub in the background shortly after starting and every six hours, and downloads newer releases quietly.
 - **After Blitz closes:** Shield installs the downloaded update and restarts its tray icon. From **v0.5.2**, it also reopens Blitz with ad blocking enabled, if **Restart Blitz after updates** is checked in the tray menu. The option is enabled by default and can be disabled anytime.
-- **From the tray:** Choose **Check for updates** at any time. The menu shows **Up to date**, **Downloaded**, or **Check failed**, along with the most recent check time. A failed check never disables ad blocking.
+- **From the tray:** Choose **Updates > Check for updates now** at any time. The menu shows **Up to date**, **Downloaded**, or **Check failed**, along with the most recent check time. A failed check never disables ad blocking.
 
 Downloads come from this repository over HTTPS and are checked against a published **SHA-256 checksum**. If GitHub is unavailable or an update fails verification, Ad Shield continues using your current version. Previous files are backed up locally.
 
@@ -73,21 +75,21 @@ Downloads come from this repository over HTTPS and are checked against a publish
 
 ## ⚙️ How it works
 
-Blitz Ad Shield launches Blitz and connects to it through the **Chromium DevTools Protocol (CDP)** over a **private pipe**, so no network port is opened. Each page and frame is paused for a moment while the block list and CSS are applied, then released, so ad requests don't slip through before the rules are in place. Shield filters selected advertising requests and applies CSS rules to hide known ad placeholders.
+Blitz Ad Shield launches Blitz and connects to it through the **Chromium DevTools Protocol (CDP)** over a **private pipe**, so no network port is opened. Each page and frame is paused for a moment while the block list and CSS are applied, then released, so ad requests don't slip through before the rules are in place. Shield asks Blitz to hand over only requests that match its block list and fails those; everything else never passes through Shield. It also applies CSS rules to hide known ad placeholders.
 
 The [PowerShell blocker](Blitz-Ad-Shield.ps1) does the filtering, and the [tray controller](Blitz-Ad-Shield-Tray.ps1) manages it. Logs are saved to `%LOCALAPPDATA%\BlitzAdShield\Logs`.
 
 It doesn't modify game files, change your DNS settings, or install a system-wide proxy.
 
-**Advanced switches** for the blocker script (`Blitz-Ad-Shield.ps1`): `-UsePort` uses the older localhost debugging port instead of the pipe, `-LegacyAttach` turns off the brief page pause, `-NoCosmetic` skips hiding ad containers, and `-DebugLog` prints what Shield attaches to and blocks.
+**Advanced switches** for the blocker script (`Blitz-Ad-Shield.ps1`): `-UsePort` uses the older localhost debugging port instead of the pipe, `-LegacyAttach` turns off the brief page pause, `-LegacyBlocking` uses the older block-list method from before v0.8, `-NoCosmetic` skips hiding ad containers, and `-DebugLog` prints what Shield attaches to and blocks.
 
 ## Troubleshooting
 
-**Blitz updated and Shield no longer connects?** Use **Check for updates** in the tray and review the logs. If Shield itself can't start, get the latest ZIP using the download link above. When Blitz installs one of its own updates at launch, it restarts itself without Shield's private connection. Shield detects that restart, closes the unprotected Blitz it just started, and opens it again with ad blocking (once per launch). If ads still show, fully quit Blitz (including its tray icon) and start it through Shield again.
+**Blitz updated and Shield no longer connects?** Use **Updates > Check for updates now** in the tray and review the logs. If Shield itself can't start, get the latest ZIP using the download link above. When Blitz installs one of its own updates at launch, it restarts itself without Shield's private connection. Shield detects that restart, closes the unprotected Blitz it just started, and opens it again with ad blocking (once per launch). If ads still show, fully quit Blitz (including its tray icon) and start it through Shield again.
 
-**Ads are back, or Blitz went to the tray on its own?** That means Shield stopped or lost its connection. Quit Blitz from its tray icon and start it through Shield. If Shield had to fall back to the localhost port, the log says so, and the port mode reconnects after short interruptions and reports the connection phase.
+**Ads are back, or Blitz went to the tray on its own?** That means Shield stopped or lost its connection. The Shield icon shows **Not protected**; click it and choose **Restart Blitz with ad blocking**. If Shield had to fall back to the localhost port, the log says so, and the port mode reconnects after short interruptions and reports the connection phase.
 
-If Blitz doesn't start, make sure it's completely closed before launching Shield again. If the tray icon isn't visible, check the hidden-icons menu. If your PC blocks the VBScript launcher, use the CMD alternative above.
+If Blitz doesn't start, quit it completely (including its own tray icon) and launch Shield again. If the tray icon isn't visible, check the hidden-icons menu. If your PC blocks the VBScript launcher, use the CMD alternative above.
 
 For other problems, open **Tray icon > Open logs folder** and check the latest `shield-...-errors.log` and `shield-....log`. [Report the problem](https://github.com/Morfildor/Blitz-Ad-Shield/issues) with your Windows and Blitz versions and the connection phase shown in the error. Remove private URLs or other sensitive details before sharing logs.
 

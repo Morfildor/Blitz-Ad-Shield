@@ -64,6 +64,11 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Pipe.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Pipe tests failed.' }
+      - name: Run tray tests
+        shell: powershell
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Tray.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Tray tests failed.' }
 
   package:
     needs: validate
